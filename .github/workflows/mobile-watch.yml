@@ -1,0 +1,164 @@
+name: Mobile Watch Checks
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - converted_to_draft
+    paths:
+      - '.github/workflows/mobile-watch.yml'
+      - 'config/pnpmfile.cjs'
+      - 'package.json'
+      - 'mobile/app.json'
+      - 'mobile/app.config.js'
+      - 'mobile/Gemfile'
+      - 'mobile/Gemfile.lock'
+      - 'mobile/package.json'
+      - 'mobile/pnpm-lock.yaml'
+      - 'mobile/pnpm-workspace.yaml'
+      - 'mobile/plugins/watch-target-plist.js'
+      - 'mobile/plugins/ios-optional-development-team.js'
+      - 'mobile/targets/watch-model/**'
+      - 'mobile/targets/watch/**'
+      - 'mobile/targets/needs-input/**'
+      - 'mobile/modules/orca-watch-connectivity/**'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/mobile-watch.yml'
+      - 'config/pnpmfile.cjs'
+      - 'package.json'
+      - 'mobile/app.json'
+      - 'mobile/app.config.js'
+      - 'mobile/Gemfile'
+      - 'mobile/Gemfile.lock'
+      - 'mobile/package.json'
+      - 'mobile/pnpm-lock.yaml'
+      - 'mobile/pnpm-workspace.yaml'
+      - 'mobile/plugins/watch-target-plist.js'
+      - 'mobile/plugins/ios-optional-development-team.js'
+      - 'mobile/targets/watch-model/**'
+      - 'mobile/targets/watch/**'
+      - 'mobile/targets/needs-input/**'
+      - 'mobile/modules/orca-watch-connectivity/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-watch-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  watch-model-tests:
+    name: Watch model Swift tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Show Swift toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      # Sources is a symlink to mobile/targets/watch/Model; SwiftPM walks it on macOS.
+      - name: Run watch model tests
+        run: swift test --package-path mobile/targets/watch-model
+
+  watch-app-build:
+    name: Watch app simulator build
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      BUNDLE_FROZEN: 'true'
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Show Xcode and watch SDKs
+        working-directory: .
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcrun simctl list runtimes
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/setup@v2
+        with:
+          install: false
+
+      - name: Install mobile dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Expo prebuild
+        env:
+          ORCA_IOS_APS_ENVIRONMENT: development
+        run: pnpm exec expo prebuild --platform ios --no-install
+
+      - name: Setup Ruby and CocoaPods
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: mobile
+
+      - name: Cache CocoaPods downloads
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: mobile-watch-cocoapods-v1-${{ hashFiles('mobile/pnpm-lock.yaml', 'mobile/app.json', 'mobile/targets/**/expo-target.config.js', 'mobile/modules/orca-watch-connectivity/ios/**') }}
+          restore-keys: |
+            mobile-watch-cocoapods-v1-
+
+      - name: Install CocoaPods
+        working-directory: mobile/ios
+        run: bundle exec pod install
+
+      - name: List Xcode schemes and targets
+        run: |
+          xcodebuild -workspace ios/Orca.xcworkspace -list
+          xcodebuild -project ios/Orca.xcodeproj -list
+
+      - name: Build OrcaWatch for watchOS Simulator
+        run: |
+          set -euo pipefail
+          if xcodebuild -workspace ios/Orca.xcworkspace -list -json | node -e '
+            const info = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const schemes = [
+              ...(info.workspace?.schemes ?? []),
+              ...(info.project?.schemes ?? [])
+            ];
+            process.exit(schemes.includes("OrcaWatch") ? 0 : 1);
+          '; then
+            xcodebuild -workspace ios/Orca.xcworkspace -scheme OrcaWatch -configuration Debug \
+              -destination 'generic/platform=watchOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build
+          else
+            xcodebuild -project ios/Orca.xcodeproj -target OrcaWatch -configuration Debug \
+              -sdk watchsimulator \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build
+          fi
