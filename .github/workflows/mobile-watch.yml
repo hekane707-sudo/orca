@@ -98,6 +98,89 @@ jobs:
           xcodebuild -showsdks
           xcrun simctl list runtimes
 
+      - name: Select watchOS Simulator
+        id: simulator
+        working-directory: .
+        run: |
+          set -euo pipefail
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+          xcrun simctl list -j | node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const info = JSON.parse(fs.readFileSync(0, "utf8"));
+            const runtimes = new Map((info.runtimes ?? []).map((r) => [r.identifier, r]));
+            const watches = [];
+            for (const [runtimeId, devices] of Object.entries(info.devices ?? {})) {
+              const runtime = runtimes.get(runtimeId) ?? {};
+              if (!/watchOS/i.test(runtimeId) && !/watchOS/i.test(runtime.name ?? "")) continue;
+              if (runtime.isAvailable === false) continue;
+              for (const device of devices ?? []) {
+                if (device.isAvailable === false) continue;
+                watches.push({
+                  ...device,
+                  runtimeId,
+                  runtimeName: runtime.name ?? runtimeId,
+                  runtimeVersion: Number.parseFloat(runtime.version ?? "0") || 0
+                });
+              }
+            }
+            if (watches.length === 0) {
+              throw new Error("no available watchOS Simulator devices; install a watchOS runtime");
+            }
+            const availablePhones = new Map();
+            for (const devices of Object.values(info.devices ?? {})) {
+              for (const device of devices ?? []) {
+                if (device.isAvailable !== false) availablePhones.set(device.udid, device);
+              }
+            }
+            const pairedPhones = new Map();
+            try {
+              const raw = execFileSync("xcrun", ["simctl", "list", "pairs", "-j"], {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "ignore"]
+              });
+              const parsed = JSON.parse(raw);
+              for (const pair of Object.values(parsed.pairs ?? parsed)) {
+                const watchUdid = pair?.watch?.udid;
+                const phoneUdid = pair?.phone?.udid;
+                if (watchUdid && phoneUdid && availablePhones.has(phoneUdid)) {
+                  pairedPhones.set(watchUdid, phoneUdid);
+                }
+              }
+            } catch {}
+            watches.sort((a, b) => {
+              if (b.runtimeVersion !== a.runtimeVersion) return b.runtimeVersion - a.runtimeVersion;
+              const paired = Number(pairedPhones.has(b.udid)) - Number(pairedPhones.has(a.udid));
+              if (paired !== 0) return paired;
+              return String(a.name).localeCompare(String(b.name));
+            });
+            const watch = watches[0];
+            const phoneUdid = pairedPhones.get(watch.udid) ?? "";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `watch_udid=${watch.udid}`,
+              `watch_name=${watch.name}`,
+              `watch_runtime=${watch.runtimeName}`,
+              `phone_udid=${phoneUdid}`
+            ].join("\n") + "\n");
+            console.log(`Selected ${watch.name} (${watch.udid}) on ${watch.runtimeName}, paired iPhone: ${phoneUdid || "none"}`);
+          '
+
+      - name: Boot watchOS Simulator
+        working-directory: .
+        env:
+          WATCH_UDID: ${{ steps.simulator.outputs.watch_udid }}
+          PHONE_UDID: ${{ steps.simulator.outputs.phone_udid }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PHONE_UDID" ]]; then
+            xcrun simctl boot "$PHONE_UDID" 2>/dev/null || true
+            xcrun simctl bootstatus "$PHONE_UDID" -b
+          fi
+          xcrun simctl boot "$WATCH_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$WATCH_UDID" -b
+          xcrun simctl list devices booted
+
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
@@ -142,6 +225,9 @@ jobs:
           xcodebuild -project ios/Orca.xcodeproj -list
 
       - name: Build OrcaWatch for watchOS Simulator
+        env:
+          WATCH_UDID: ${{ steps.simulator.outputs.watch_udid }}
+          WATCH_DERIVED_DATA: ${{ runner.temp }}/orca-watch-derived
         run: |
           set -euo pipefail
           if xcodebuild -workspace ios/Orca.xcworkspace -list -json | node -e '
@@ -153,12 +239,86 @@ jobs:
             process.exit(schemes.includes("OrcaWatch") ? 0 : 1);
           '; then
             xcodebuild -workspace ios/Orca.xcworkspace -scheme OrcaWatch -configuration Debug \
-              -destination 'generic/platform=watchOS Simulator' \
+              -destination "id=$WATCH_UDID" -derivedDataPath "$WATCH_DERIVED_DATA" \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
               build
           else
             xcodebuild -project ios/Orca.xcodeproj -target OrcaWatch -configuration Debug \
-              -sdk watchsimulator \
+              -sdk watchsimulator -derivedDataPath "$WATCH_DERIVED_DATA" \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
               build
           fi
+
+      - name: Resolve built OrcaWatch.app
+        id: app
+        env:
+          WATCH_DERIVED_DATA: ${{ runner.temp }}/orca-watch-derived
+        run: |
+          set -euo pipefail
+          app_path=$(find "$WATCH_DERIVED_DATA/Build/Products" -maxdepth 3 -type d -name 'OrcaWatch.app' | head -n 1)
+          if [[ -z "$app_path" ]]; then
+            find "$WATCH_DERIVED_DATA/Build/Products" -maxdepth 3 -print >&2
+            echo "OrcaWatch.app not found under $WATCH_DERIVED_DATA/Build/Products" >&2
+            exit 1
+          fi
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Info.plist")
+          echo "app_path=$app_path" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=$bundle_id" >> "$GITHUB_OUTPUT"
+          echo "App: $app_path"
+          echo "Bundle id: $bundle_id"
+
+      - name: Install and launch OrcaWatch in Simulator
+        env:
+          WATCH_UDID: ${{ steps.simulator.outputs.watch_udid }}
+          APP_PATH: ${{ steps.app.outputs.app_path }}
+          BUNDLE_ID: ${{ steps.app.outputs.bundle_id }}
+          WATCH_ARTIFACTS: ${{ runner.temp }}/orca-watch-artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "$WATCH_ARTIFACTS/screenshots" "$WATCH_ARTIFACTS/logs"
+          xcrun simctl install "$WATCH_UDID" "$APP_PATH" 2>&1 | tee "$WATCH_ARTIFACTS/logs/install.log"
+          launch() {
+            local screen="$1"
+            echo "Launching $BUNDLE_ID -OrcaWatchMock -OrcaWatchScreen $screen" | tee -a "$WATCH_ARTIFACTS/logs/launch.log"
+            xcrun simctl launch "$WATCH_UDID" "$BUNDLE_ID" \
+              -OrcaWatchMock -OrcaWatchScreen "$screen" 2>&1 | tee -a "$WATCH_ARTIFACTS/logs/launch.log"
+          }
+          launch sessions
+          sleep 12
+          xcrun simctl io "$WATCH_UDID" screenshot "$WATCH_ARTIFACTS/screenshots/sessions.png"
+          sleep 3
+          xcrun simctl io "$WATCH_UDID" screenshot "$WATCH_ARTIFACTS/screenshots/sessions-later.png"
+          xcrun simctl terminate "$WATCH_UDID" "$BUNDLE_ID" || true
+          sleep 1
+          launch prompt
+          sleep 8
+          xcrun simctl io "$WATCH_UDID" screenshot "$WATCH_ARTIFACTS/screenshots/prompt.png"
+
+      - name: Collect simulator diagnostics
+        if: always()
+        working-directory: .
+        env:
+          WATCH_UDID: ${{ steps.simulator.outputs.watch_udid }}
+          WATCH_ARTIFACTS: ${{ runner.temp }}/orca-watch-artifacts
+        run: |
+          set -uo pipefail
+          mkdir -p "$WATCH_ARTIFACTS/logs"
+          xcrun simctl list devices > "$WATCH_ARTIFACTS/logs/devices.txt" 2>&1 || true
+          if [[ -n "${WATCH_UDID:-}" ]]; then
+            xcrun simctl spawn "$WATCH_UDID" log show --last 5m --style compact \
+              --predicate 'process == "OrcaWatch"' > "$WATCH_ARTIFACTS/logs/orcawatch.log" 2>&1 || true
+            xcrun simctl spawn "$WATCH_UDID" log show --last 5m --style compact \
+              --predicate 'eventMessage CONTAINS[c] "OrcaWatch"' > "$WATCH_ARTIFACTS/logs/simulator.log" 2>&1 || true
+          fi
+          if [[ -f "$WATCH_ARTIFACTS/logs/orcawatch.log" ]]; then
+            tail -n 100 "$WATCH_ARTIFACTS/logs/orcawatch.log"
+          fi
+
+      - name: Upload watch simulator artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: orca-watch-simulator
+          path: ${{ runner.temp }}/orca-watch-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
