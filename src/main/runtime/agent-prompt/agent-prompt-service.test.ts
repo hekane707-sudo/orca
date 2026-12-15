@@ -154,4 +154,27 @@ describe('AgentPromptService', () => {
     expect(await service.respond(input)).toEqual({ ok: false, reason: 'unavailable' })
     expect(calls).toBe(1)
   })
+
+  it('bounds the replay ledger and evicts oldest settled operations', async () => {
+    let calls = 0
+    const service = new AgentPromptService(
+      {
+        list: () => [prompt],
+        targetExists: () => true,
+        apply: async () => {
+          calls += 1
+          return { ok: true }
+        }
+      },
+      2
+    )
+    for (const clientOperationId of ['op-1', 'op-2', 'op-3']) {
+      expect(await service.respond({ ...input, clientOperationId })).toEqual({ ok: true })
+    }
+    expect(calls).toBe(3)
+    expect(await service.respond({ ...input, clientOperationId: 'op-1' })).toEqual({ ok: true })
+    expect(calls).toBe(4)
+    expect(await service.respond({ ...input, clientOperationId: 'op-1' })).toEqual({ ok: true })
+    expect(calls).toBe(4)
+  })
 })

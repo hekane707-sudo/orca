@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PendingPrompt } from '../agent-status/contracts/agent-pending-prompt'
+import { AgentPromptRespondParams } from '../rpc-contract/agent-prompt-params'
 import {
   agentPromptOptionRole,
   mapChatPrompt,
@@ -32,7 +33,48 @@ const approval = {
 describe('pending agent prompts', () => {
   it('keeps a known denial even when its label says always', () => {
     expect(agentPromptOptionRole('deny', 'Always deny')).toBe('deny')
+    expect(agentPromptOptionRole('reject_always', 'Always reject')).toBe('deny')
+    expect(agentPromptOptionRole('custom', 'Always deny')).toBe('deny')
     expect(agentPromptOptionRole('allow_always', 'Always')).toBe('approve-always')
+  })
+
+  it('uses the provider intent for approval option roles', () => {
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the fixture is one approval item; the mapper reads only these fields.
+    const item = {
+      ...approval,
+      body: {
+        ...approval.body,
+        options: [
+          { id: 'acp-1', label: 'Allow once', intent: 'allow_once' },
+          { id: 'acp-2', label: 'Always allow', intent: 'allow_always' },
+          { id: 'acp-3', label: 'Reject always', intent: 'reject_always' }
+        ]
+      }
+    } as ChatPromptSourceItem
+    expect(
+      mapChatPrompt({
+        sessionId: 'session01',
+        worktreeId: 'folder-notes',
+        agent: 'acp',
+        item
+      })?.options
+    ).toEqual([
+      { optionId: 'acp-1', label: 'Allow once', role: 'approve' },
+      { optionId: 'acp-2', label: 'Always allow', role: 'approve-always' },
+      { optionId: 'acp-3', label: 'Reject always', role: 'deny' }
+    ])
+  })
+
+  it('accepts option ids the journal and structured answer wire allow', () => {
+    const base = {
+      promptId: 'term:pty-1:0123456789abcdef0123',
+      optionId: 'o'.repeat(1024),
+      clientOperationId: 'op-1'
+    }
+    expect(AgentPromptRespondParams.safeParse(base).success).toBe(true)
+    expect(
+      AgentPromptRespondParams.safeParse({ ...base, optionId: 'o'.repeat(1025) }).success
+    ).toBe(false)
   })
 
   it('maps a chat approval whose item id contains a colon', () => {

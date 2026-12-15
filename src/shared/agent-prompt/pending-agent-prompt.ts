@@ -1,6 +1,7 @@
 import { isAgentSessionId } from '../agent-session/lifecycle/agent-session-record'
 import type {
   AgentJournalApprovalItem,
+  AgentJournalPromptIntent,
   AgentJournalQuestionItem,
   AgentJournalRenderItem
 } from '../agent-session/journal/agent-session-journal-types'
@@ -10,7 +11,17 @@ import type { PendingPrompt } from '../agent-status/contracts/agent-pending-prom
 const DETAIL_MAX = 300
 const TERMINAL_FINGERPRINT = /^[0-9a-f]{20}$/
 const APPROVE_IDS = new Set(['allow', 'allow_once', 'accept', 'approve', 'yes'])
-const DENY_IDS = new Set(['deny', 'reject', 'reject_once', 'decline', 'no', 'cancel'])
+const DENY_IDS = new Set([
+  'deny',
+  'reject',
+  'reject_once',
+  'reject_always',
+  'reject-always',
+  'decline',
+  'no',
+  'cancel'
+])
+const DENY_LABEL = /\b(?:deny|reject|decline|cancel|never)\b/i
 const ALWAYS_IDS = new Set([
   'allowForSession',
   'allow_always',
@@ -33,12 +44,26 @@ export function clipAgentPromptDetail(value: string): string | undefined {
   return normalized.length <= DETAIL_MAX ? normalized : `${normalized.slice(0, DETAIL_MAX - 1)}…`
 }
 
-export function agentPromptOptionRole(optionId: string, label: string): AgentPromptOptionRole {
+export function agentPromptOptionRole(
+  optionId: string,
+  label: string,
+  intent?: AgentJournalPromptIntent
+): AgentPromptOptionRole {
+  if (intent !== undefined) {
+    return intent === 'allow_once'
+      ? 'approve'
+      : intent === 'allow_always'
+        ? 'approve-always'
+        : 'deny'
+  }
   if (DENY_IDS.has(optionId)) {
     return 'deny'
   }
-  if (ALWAYS_IDS.has(optionId) || /always/i.test(label)) {
+  if (ALWAYS_IDS.has(optionId)) {
     return 'approve-always'
+  }
+  if (/always/i.test(label)) {
+    return DENY_LABEL.test(label) ? 'deny' : 'approve-always'
   }
   if (APPROVE_IDS.has(optionId)) {
     return 'approve'
@@ -115,7 +140,7 @@ export function parseAgentPromptId(promptId: string): boolean {
 }
 
 function promptOptions(
-  options: readonly { id: string; label: string }[]
+  options: readonly { id: string; label: string; intent?: AgentJournalPromptIntent }[]
 ): PendingAgentPrompt['options'] | null {
   const mapped = options.flatMap((option) => {
     const optionId = option.id.trim()
@@ -123,7 +148,7 @@ function promptOptions(
     if (!optionId || !label) {
       return []
     }
-    return [{ optionId, label, role: agentPromptOptionRole(optionId, label) }]
+    return [{ optionId, label, role: agentPromptOptionRole(optionId, label, option.intent) }]
   })
   return mapped.length === options.length && mapped.length > 0 ? mapped : null
 }

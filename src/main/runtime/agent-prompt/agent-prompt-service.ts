@@ -24,11 +24,16 @@ type LedgerEntry = {
 
 const unavailable: AgentPromptRespondResult = { ok: false, reason: 'unavailable' }
 
+type LedgerSlot = { promise: Promise<LedgerEntry>; settled: boolean }
+
 /** One answer per caller and clientOperationId. A repeat with a different prompt or option is rejected. */
 export class AgentPromptService {
-  private readonly ledger = new Map<string, Promise<LedgerEntry>>()
+  private readonly ledger = new Map<string, LedgerSlot>()
 
-  constructor(private readonly directory: AgentPromptDirectory) {}
+  constructor(
+    private readonly directory: AgentPromptDirectory,
+    private readonly maxLedgerEntries = 512
+  ) {}
 
   listPending(): { prompts: PendingAgentPrompt[] } {
     return { prompts: [...this.directory.list()] }
@@ -43,14 +48,34 @@ export class AgentPromptService {
     const key = `${input.callerKey}\0${input.clientOperationId}`
     const existing = this.ledger.get(key)
     if (existing) {
-      const entry = await existing
+      const entry = await existing.promise
       return entry.promptId === input.promptId && entry.optionId === input.optionId
         ? entry.result
         : { ok: false, reason: 'rejected' }
     }
-    const pending = this.settle(input)
-    this.ledger.set(key, pending)
-    return (await pending).result
+    const slot: LedgerSlot = { promise: this.settle(input), settled: false }
+    this.ledger.set(key, slot)
+    void slot.promise.then(() => {
+      slot.settled = true
+      this.pruneLedger()
+    })
+    this.pruneLedger()
+    return (await slot.promise).result
+  }
+
+  /** Bound replay memory; caller-supplied operation ids must not grow it without limit. */
+  private pruneLedger(): void {
+    if (this.ledger.size <= this.maxLedgerEntries) {
+      return
+    }
+    for (const [key, slot] of this.ledger) {
+      if (this.ledger.size <= this.maxLedgerEntries) {
+        break
+      }
+      if (slot.settled) {
+        this.ledger.delete(key)
+      }
+    }
   }
 
   private settle(input: {

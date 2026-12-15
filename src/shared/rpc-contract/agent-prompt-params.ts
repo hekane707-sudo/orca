@@ -1,6 +1,7 @@
 import * as z from 'zod'
 import { lazyZodSchema } from '../schema/lazy-zod-schema'
 import { Identifier } from './structured-agent-session/structured-agent-session-identifiers'
+import { AGENT_SESSION_RESPONSE_OPTION_ID_MAX_LENGTH } from '../agent-session/requests/prompts/agent-session-question-answer'
 
 export const AGENT_PROMPT_OPTION_ROLES = ['approve', 'approve-always', 'deny', 'other'] as const
 
@@ -57,7 +58,7 @@ export const AgentPromptRespondParams = lazyZodSchema(() =>
   z
     .object({
       promptId: Identifier('Invalid prompt id', 2048),
-      optionId: Identifier('Invalid option id'),
+      optionId: Identifier('Invalid option id', AGENT_SESSION_RESPONSE_OPTION_ID_MAX_LENGTH),
       clientOperationId: Identifier('Invalid client operation id')
     })
     .strict()
