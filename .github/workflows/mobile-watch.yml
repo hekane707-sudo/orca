@@ -58,7 +58,7 @@ jobs:
   watch-model-tests:
     name: Watch model Swift tests
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -78,7 +78,7 @@ jobs:
   watch-app-build:
     name: Watch app simulator build
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       BUNDLE_FROZEN: 'true'
